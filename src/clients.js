@@ -58,6 +58,14 @@ CREATE TABLE IF NOT EXISTS referrals (
   status_by           INTEGER REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS ix_ref_client ON referrals(client_id, status);
+
+-- Ryhmäkirjauksen osallistujien nimimerkit (yksi ryhmäkirjaus voi linkittyä useaan asiakkaaseen)
+CREATE TABLE IF NOT EXISTS encounter_clients (
+  encounter_id TEXT NOT NULL REFERENCES encounters(id) ON DELETE CASCADE,
+  client_id    INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+  PRIMARY KEY (encounter_id, client_id)
+);
+CREATE INDEX IF NOT EXISTS ix_encounter_clients_client ON encounter_clients(client_id);
 CREATE INDEX IF NOT EXISTS ix_ref_encounter ON referrals(encounter_id);
 `);
 if (!db.prepare('PRAGMA table_info(encounters)').all().some(c => c.name === 'client_id')) {
@@ -178,9 +186,13 @@ function generateUniqueCode(projectId) {
 
 // Palaavan asiakkaan yhteenveto kirjaajalle. Näytetään vain avoimet ohjaukset
 // (palvelu ja päivämäärä), ei muiden hankkeiden vapaatekstejä tai muita tietoja.
+// Asiakkaan kohtaamiset: yksilökirjaukset (encounters.client_id) ja ryhmäkirjaukset (encounter_clients).
+const CLIENT_ENCOUNTERS = `(SELECT x.id, x.project_id, x.encounter_date, x.kind, x.deleted_at, COALESCE(x.client_id, ec.client_id) AS client_id
+  FROM encounters x LEFT JOIN encounter_clients ec ON ec.encounter_id = x.id)`;
+
 function clientSummary(clientId) {
   const s = db.prepare(`SELECT COUNT(*) encounters, MIN(encounter_date) first_date, MAX(encounter_date) last_date
-                        FROM encounters WHERE client_id = ? AND deleted_at IS NULL`).get(clientId);
+                        FROM ${CLIENT_ENCOUNTERS} ce WHERE client_id = ? AND deleted_at IS NULL`).get(clientId);
   const open = db.prepare(`SELECT r.id, r.referred_on, rs.name service FROM referrals r
                            JOIN referral_services rs ON rs.id = r.service_id
                            JOIN encounters e ON e.id = r.encounter_id AND e.deleted_at IS NULL
@@ -193,8 +205,10 @@ function clientSummary(clientId) {
  * Tarkistaa lomakkeen asiakastunniste- ja ohjausosan uutta kirjausta varten.
  * Palauttaa { error } tai { client: {mode, hash, id}, services: [id], updates: [{id, status}] }.
  */
-function prepareClientPart(body, type, sensitiveHit, projectId) {
-  const out = { client: null, services: [], updates: [] };
+const MAX_GROUP_REFS = 50;
+function prepareClientPart(body, type, sensitiveHit, projectId, personCount = null) {
+  const out = { client: null, services: [], updates: [], group: [] };
+  if (type === 'ryhma') return prepareGroupPart(out, body, sensitiveHit, projectId, personCount);
   if (type !== 'yksilo') return out;
   const mode = body.client_mode || 'none';
   if (!['none', 'existing', 'new'].includes(mode)) return { error: 'Virheellinen asiakastunnisteen valinta.' };
@@ -227,6 +241,25 @@ function prepareClientPart(body, type, sensitiveHit, projectId) {
   return out;
 }
 
+// Ryhmäkirjauksen nimimerkit: tunnettu nimimerkki linkittyy olemassa olevaan asiakkaaseen, uusi luodaan.
+function prepareGroupPart(out, body, sensitiveHit, projectId, personCount) {
+  const refs = Array.isArray(body.group_refs) ? body.group_refs.map(String).filter(r => r.trim()) : [];
+  if (!refs.length) return out;
+  if (!ENABLED) return { error: 'Asiakastunnisteet eivät ole käytössä (PSEUDONYM_KEY puuttuu palvelimelta).' };
+  if (refs.length > MAX_GROUP_REFS) return { error: `Ryhmäkirjaukseen voi lisätä enintään ${MAX_GROUP_REFS} nimimerkkiä.` };
+  const seen = new Set();
+  for (const ref of refs) {
+    const err = validateRef(ref, sensitiveHit); if (err) return { error: `Ryhmän nimimerkki ${out.group.length + 1}: ${err}` };   // ei nimimerkkiä viestiin (virheloki)
+    const hash = hashRef(projectId, ref);
+    if (seen.has(hash)) return { error: 'Sama nimimerkki on lisätty kahdesti.' };
+    seen.add(hash);
+    const existing = findClient(projectId, ref);
+    out.group.push({ hash, projectId, id: existing ? existing.id : null });
+  }
+  if (personCount != null && out.group.length > personCount) return { error: 'Nimimerkkejä on enemmän kuin eri osallistujia. Tarkista osallistujien määrä.' };
+  return out;
+}
+
 /** Tallentaa asiakas- ja ohjausosan. Kutsutaan kirjauksen tallennustransaktion sisällä. */
 function applyClientPart(part, { encounterId, encounterDate, userId, isTest = 0 }) {
   let clientId = null;
@@ -237,6 +270,11 @@ function applyClientPart(part, { encounterId, encounterDate, userId, isTest = 0 
         .run(part.client.projectId, part.client.hash, part.client.generated ? 1 : 0, userId, isTest).lastInsertRowid;
     }
     db.prepare('UPDATE encounters SET client_id = ? WHERE id = ?').run(clientId, encounterId);
+  }
+  for (const g of part.group || []) {
+    const gid = g.id || db.prepare('INSERT INTO clients (project_id, ref_hash, generated, created_by, is_test) VALUES (?, ?, 0, ?, ?)')
+      .run(g.projectId, g.hash, userId, isTest).lastInsertRowid;
+    db.prepare('INSERT OR IGNORE INTO encounter_clients (encounter_id, client_id) VALUES (?, ?)').run(encounterId, gid);
   }
   const insR = db.prepare('INSERT INTO referrals (encounter_id, client_id, service_id, referred_on, status) VALUES (?, ?, ?, ?, ?)');
   for (const sid of part.services) insR.run(encounterId, clientId, sid, encounterDate, clientId ? 'avoin' : 'ei_seurattavissa');
@@ -268,7 +306,7 @@ function migratePlaintextPseudonyms() {
 function applyRetention() {
   if (!(RETENTION_MONTHS > 0)) return 0;
   const stale = db.prepare(`SELECT c.id FROM clients c
-    WHERE COALESCE((SELECT MAX(encounter_date) FROM encounters e WHERE e.client_id = c.id), substr(c.created_at, 1, 10))
+    WHERE COALESCE((SELECT MAX(encounter_date) FROM ${CLIENT_ENCOUNTERS} e WHERE e.client_id = c.id), substr(c.created_at, 1, 10))
           < date('now', ?)`).all(`-${RETENTION_MONTHS} months`).map(r => r.id);
   if (!stale.length) return 0;
   db.transaction(() => {
@@ -301,9 +339,9 @@ function pathStats({ from, to, projectIds, projectId }) {
   // Asiakas kuuluu aina yhteen hankkeeseen, joten hankkeiden välisiä lukuja ei ole.
   const toDate = to || '9999-12-31';
   const lifetime = db.prepare(`
-    WITH c AS (SELECT DISTINCT e.client_id id FROM encounters e WHERE ${W} AND e.client_id IS NOT NULL)
+    WITH c AS (SELECT DISTINCT e.client_id id FROM ${CLIENT_ENCOUNTERS} e WHERE ${W} AND e.client_id IS NOT NULL)
     SELECT c.id, COUNT(x.id) visits, MIN(x.encounter_date) first_date
-    FROM c JOIN encounters x ON x.client_id = c.id AND x.deleted_at IS NULL AND x.encounter_date <= ?
+    FROM c JOIN ${CLIENT_ENCOUNTERS} x ON x.client_id = c.id AND x.deleted_at IS NULL AND x.encounter_date <= ?
     GROUP BY c.id`).all(...p, toDate);
 
   const newClients = lifetime.filter(c => !from || c.first_date >= from).length;
@@ -347,7 +385,7 @@ function recurringStats({ from, to, projectIds, projectId }) {
   if (projectId) { where.push('e.project_id = ?'); p.push(projectId); }
   const W = where.join(' AND ');
   const per = db.prepare(`SELECT e.client_id id, COUNT(*) n, julianday(MAX(e.encounter_date)) - julianday(MIN(e.encounter_date)) days
-                          FROM encounters e WHERE ${W} GROUP BY e.client_id`).all(...p);
+                          FROM ${CLIENT_ENCOUNTERS} e WHERE ${W} GROUP BY e.client_id`).all(...p);
   const rec = per.filter(c => c.n >= 2);
   const recIds = new Set(rec.map(c => c.id));
   const encounters = rec.reduce((a, c) => a + c.n, 0);
@@ -364,7 +402,7 @@ function recurringStats({ from, to, projectIds, projectId }) {
   const optionShares = (key) => {
     const q = db.prepare('SELECT id, label, options FROM questions WHERE key = ?').get(key);
     if (!q) return null;
-    const rows = db.prepare(`SELECT e.client_id cid, a.value FROM encounters e JOIN encounter_answers a ON a.encounter_id = e.id AND a.question_id = ?
+    const rows = db.prepare(`SELECT e.client_id cid, a.value FROM ${CLIENT_ENCOUNTERS} e JOIN encounter_answers a ON a.encounter_id = e.id AND a.question_id = ?
                              WHERE ${W}`).all(q.id, ...p);
     const byClient = new Map();
     for (const r of rows) {

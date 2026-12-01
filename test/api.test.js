@@ -904,3 +904,57 @@ test('tilastojen suodattimet: ylläpito valitsee yhteiset kysymykset, monivalint
   assert.equal(t.status, 200, JSON.stringify(t.data));
   assert.equal((await a('PUT', '/dash-filters', { keys: ['ika', 'sukupuoli'] })).status, 200);
 });
+
+test('tietoturva: pääkäyttäjätason toiminnot vain adminille, /version ja istunnon enimmäiskesto', async () => {
+  const a = users.admin;
+  const r = await a('POST', '/roles', { label: 'Käyttäjävastaava', recorder_index: 0, permissions: { manageUsers: true } });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  const u = await a('POST', '/users', { name: 'Käyttäjä Vastaava', email: 'kv@t.fi', role: r.data.key, project_ids: [] });
+  assert.equal(u.status, 201, JSON.stringify(u.data));
+  const first = await login('kv@t.fi', u.data.temporaryPassword);
+  assert.equal((await first('POST', '/me/password', { current: u.data.temporaryPassword, next: 'Uusi-salasana-789' })).status, 200);
+  const kv = await login('kv@t.fi', 'Uusi-salasana-789');
+  const list = (await kv('GET', '/users')).data.users;
+  const admin = list.find(x => x.role === 'admin'); const me = list.find(x => x.email === 'kv@t.fi');
+  // Käyttäjienhallinta ei riitä pääkäyttäjäksi korottamiseen eikä pääkäyttäjän muokkaamiseen
+  assert.equal((await kv('PUT', '/users/' + me.id, { name: me.name, email: me.email, role: 'admin', project_ids: [] })).status, 403);
+  assert.equal((await kv('POST', '/users', { name: 'Uusi Admin', email: 'ua@t.fi', role: 'admin', project_ids: [] })).status, 403);
+  assert.equal((await kv('POST', '/users/' + admin.id + '/reset-password')).status, 403);
+  assert.equal((await kv('POST', '/users/' + admin.id + '/reset-mfa')).status, 403);
+  assert.equal((await kv('PUT', '/users/' + admin.id, { name: admin.name, email: admin.email, role: 'admin', project_ids: [] })).status, 403);
+  assert.equal((await kv('POST', '/roles', { label: 'Kaikki oikeudet', recorder_index: 0, permissions: { manageUsers: true } })).status, 403);
+  assert.equal((await kv('POST', '/users', { name: 'Tavallinen Tunnus', email: 'tav@t.fi', role: 'tuntityontekija', project_ids: [] })).status, 201);
+  // Kirjautumaton /version ei kerro Node-versiota
+  const v = await (await fetch(base + '/version')).json();
+  assert.ok(v.build && v.node === undefined);
+  // Istunnon ehdoton enimmäiskesto (kirjautumisaika siirretään 13 tuntia taaksepäin)
+  assert.equal((await kv('GET', '/me')).status, 200);
+  const old = Date.now() - 13 * 3600e3;
+  db.prepare("UPDATE sessions SET sess = json_set(sess, '$.loginAt', ?) WHERE json_extract(sess, '$.userId') = ?").run(old, me.id);
+  assert.equal((await kv('GET', '/me')).status, 401);
+});
+
+test('ryhmäkirjaus: osallistujien nimimerkit yhdistyvät asiakkaisiin', async () => {
+  const p = P(); const ht = users.hanketyontekija; const a = users.admin;
+  const look = async (ref) => (await a('POST', '/clients/lookup', { ref, project_id: p.KATUKLINIKKA, mode: 'existing' })).data;
+  const before = await look('revontuli77');
+  assert.ok(before.found, 'yksilökirjauksen asiakas on olemassa');
+  const g = (extra) => basePayload(p.KATUKLINIKKA, { encounter_type: 'ryhma', encounter_count: 6, person_count: 3, ...extra });
+  let r = await ht('POST', '/encounters', g({ group_refs: ['Revontuli 77', 'Ryhmä Karhu', 'Ryhmä Ilves', 'Neljäs Nimi'] }));
+  assert.equal(r.status, 400, 'enemmän nimimerkkejä kuin osallistujia');
+  r = await ht('POST', '/encounters', g({ group_refs: ['Ryhmä Karhu', 'RYHMÄ-karhu'] }));
+  assert.equal(r.status, 400, 'sama nimimerkki kahdesti');
+  r = await ht('POST', '/encounters', g({ group_refs: ['matti.meikalainen@example.com'] }));
+  assert.equal(r.status, 400, 'tunnistetieto torjutaan');
+  r = await ht('POST', '/encounters', g({ group_refs: ['Revontuli 77', 'Ryhmä Karhu'] }));
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal((await look('revontuli77')).summary.encounters, before.summary.encounters + 1, 'palaava asiakas: ryhmä lasketaan');
+  const karhu = await look('ryhmä karhu');
+  assert.ok(karhu.found); assert.equal(karhu.summary.encounters, 1, 'uusi asiakas luotiin ryhmäkirjauksesta');
+  const e = (await ht('GET', '/encounters/' + r.data.id)).data.encounter;
+  assert.equal(e.group_clients, 2);
+  // Yksilökirjauksessa ryhmän nimimerkkejä ei käsitellä
+  r = await ht('POST', '/encounters', basePayload(p.KATUKLINIKKA, { group_refs: ['Ryhmä Ilves'] }));
+  assert.equal(r.status, 201);
+  assert.equal((await look('ryhmä ilves')).found, false);
+});

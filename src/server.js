@@ -23,8 +23,13 @@ const QRCode = require('qrcode');
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+// Tuotannossa istuntoavain on pakollinen: satunnainen oletusavain katkaisisi istunnot jokaisessa
+// uudelleenkäynnistyksessä ja useamman instanssin välillä.
+if (IS_PROD && String(process.env.SESSION_SECRET || '').length < 32) throw new Error('SESSION_SECRET puuttuu tai on alle 32 merkkiä.');
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_HOURS = Number(process.env.SESSION_HOURS || 10);
+// Istunnon ehdoton enimmäiskesto kirjautumisesta (rolling-evästeestä riippumatta)
+const SESSION_MAX_HOURS = Number(process.env.SESSION_MAX_HOURS || 12);
 
 // ---------------------------------------------------------------------------
 // Istuntovarasto SQLiteen (ei muistivuotoja, istunnot säilyvät uudelleenkäynnistyksessä)
@@ -122,6 +127,14 @@ function userProjectIds(user) {
 }
 
 function requireAuth(req, res, next) {
+  if (req.session.userId) {
+    // Vanhat istunnot (ennen loginAt-kenttää) saavat aikaleiman ensimmäisestä pyynnöstä
+    if (!req.session.loginAt) req.session.loginAt = Date.now();
+    else if (Date.now() - req.session.loginAt > SESSION_MAX_HOURS * 3600e3) {
+      req.session.destroy(() => {});
+      return bad(res, 'Istunto vanheni. Kirjaudu uudelleen.', 401);
+    }
+  }
   const user = loadUser(req);
   if (!user) { if (req.session.userId) req.session.destroy(() => {}); return bad(res, 'Kirjaudu sisään.', 401); }
   req.user = user;
@@ -130,6 +143,10 @@ function requireAuth(req, res, next) {
   next();
 }
 const requirePerm = (perm) => (req, res, next) => (can(req.user, perm) ? next() : bad(res, 'Ei oikeutta.', 403));
+// Pääkäyttäjätason toiminnot (roolien muokkaus, admin-roolin myöntäminen ja pääkäyttäjien muokkaus) vain
+// pääkäyttäjälle, vaikka käyttäjienhallinnan oikeus annettaisiin muullekin roolille.
+const requireAdminRole = (req, res, next) => (req.user.role === 'admin' ? next() : bad(res, 'Vain pääkäyttäjä voi tehdä tämän.', 403));
+const touchesAdmin = (req, target) => req.user.role !== 'admin' && (req.body.role === 'admin' || (target && target.role === 'admin'));
 
 const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(Date.parse(s + 'T00:00:00Z'));
 // Päivämäärä Suomen ajassa (palvelin voi olla UTC-ajassa, jolloin yöllä päivä olisi väärä)
@@ -284,6 +301,13 @@ function encounterVisibleWhere(user, projectIds) {
 // ---------------------------------------------------------------------------
 // Kirjautuminen
 // ---------------------------------------------------------------------------
+// Tilikohtainen raja: vain epäonnistuneet yritykset lasketaan, joten hajautettu salasanaruiskutus
+// samaan tunnukseen pysähtyy, vaikka IP vaihtuisi. (Laskurit ovat instanssikohtaisia.)
+const accountLimiter = rateLimit({ windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.ACCOUNT_LOGIN_LIMIT || Math.max(20, Number(process.env.LOGIN_RATE_LIMIT || 10) * 2)),
+  skipSuccessfulRequests: true, standardHeaders: true, legacyHeaders: false, validate: false,
+  keyGenerator: (req) => 'acct:' + String((req.body && req.body.email) || '').trim().toLowerCase(),
+  message: { error: 'Liian monta epäonnistunutta kirjautumista tälle tunnukselle. Yritä uudelleen 15 minuutin kuluttua.' } });
 const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: Number(process.env.LOGIN_RATE_LIMIT || 10), standardHeaders: true, legacyHeaders: false,
   message: { error: 'Liian monta kirjautumisyritystä. Yritä uudelleen 15 minuutin kuluttua.' } });
 
@@ -316,6 +340,7 @@ function completeLogin(req, res, u, method, done) {
     if (err) return bad(res, 'Kirjautuminen epäonnistui.', 500);
     req.session.userId = u.id;
     req.session.authMethod = method;
+    req.session.loginAt = Date.now();
     db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(u.id);
     audit(u.id, 'login', 'user', u.id, { method });
     done();
@@ -382,7 +407,7 @@ app.get('/api/suggest', requireAuth, requirePerm('record'), suggestLimiter, (req
 app.get('/api/auth/config', (req, res) => res.json({ entra: auth.entraEnabled(), mfaRequired: auth.mfaRequired(), trustedDays: TRUSTED_DAYS }));
 
 // 1. vaihe: sähköposti ja salasana (paikalliset tunnukset, esim. tuntityöntekijät)
-app.post('/api/login', loginLimiter, (req, res) => {
+app.post('/api/login', loginLimiter, accountLimiter, (req, res) => {
   const email = String(req.body.email || '').trim();
   const password = String(req.body.password || '');
   const u = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
@@ -475,7 +500,9 @@ app.get('/auth/callback', loginLimiter, async (req, res) => {
   const cfg = auth.entraConfig();
   if (claims.tid && cfg.tenant && claims.tid !== cfg.tenant) return loginError(res, 'Tunnus ei kuulu säätiön organisaatioon.');
   const oid = claims.oid || claims.sub;
-  const email = String(claims.email || claims.preferred_username || '').trim().toLowerCase();
+  // Tunnus liitetään ensisijaisesti UPN:llä (preferred_username), jota vain tenantin ylläpito voi muuttaa;
+  // email-väite ei ole luotettava tunniste (Microsoftin ohje).
+  const email = String(claims.preferred_username || claims.email || '').trim().toLowerCase();
   const name = String(claims.name || email).trim();
   const roleClaims = Array.isArray(claims.roles) ? claims.roles.filter(r => perms.role(r) && perms.role(r).active) : [];
   // Useasta roolista valitaan ensimmäinen roolien järjestyksessä (Hallinta → Roolit)
@@ -576,7 +603,7 @@ app.post('/api/encounters', requireAuth, requirePerm('record'), (req, res) => {
   if (v.error) return bad(res, v.error);
   // Palveluohjausten seuranta kuuluu Asiakaspolut-toimintoon: piilotettuna ohjauksia ei kirjata
   const body = featureEnabled('paths') ? req.body : { ...req.body, referrals: [], referral_updates: [] };
-  const cp = clients.prepareClientPart(body, v.data.kind, sensitiveHit, v.data.project_id);
+  const cp = clients.prepareClientPart(body, v.data.kind, sensitiveHit, v.data.project_id, v.data.person_count);
   if (cp.error) return bad(res, cp.error);
   const id = reqId && !db.prepare('SELECT 1 FROM encounters WHERE id = ?').get(reqId) ? reqId : crypto.randomUUID();
   db.transaction(() => {
@@ -586,8 +613,9 @@ app.post('/api/encounters', requireAuth, requirePerm('record'), (req, res) => {
     const ins = db.prepare('INSERT INTO encounter_answers (encounter_id, question_id, value) VALUES (?, ?, ?)');
     for (const a of v.answers) ins.run(id, a.question_id, a.value);
     clients.applyClientPart(cp, { encounterId: id, encounterDate: v.data.encounter_date, userId: req.user.id });
-    audit(req.user.id, 'encounter_create', 'encounter', id, cp.client || cp.services.length || cp.updates.length
-      ? { client: cp.client ? cp.client.mode : 'none', referrals: cp.services.length, referral_updates: cp.updates.length } : null);
+    audit(req.user.id, 'encounter_create', 'encounter', id, cp.client || cp.services.length || cp.updates.length || cp.group.length
+      ? { client: cp.client ? cp.client.mode : 'none', referrals: cp.services.length, referral_updates: cp.updates.length,
+          ...(cp.group.length ? { group_clients: cp.group.length, group_new: cp.group.filter(g => !g.id).length } : {}) } : null);
   })();
   res.status(201).json({ id });
 });
@@ -636,7 +664,8 @@ app.get('/api/encounters/:id', requireAuth, (req, res) => {
   const { pseudonym, client_id, ...pub } = e;
   const nameOf = (id) => id == null ? null : (db.prepare('SELECT name FROM users WHERE id = ?').get(id) || {}).name || null;
   pub.created_by_name = nameOf(e.created_by); pub.performed_by_name = nameOf(e.performed_by);
-  res.json({ encounter: { ...pub, client_linked: !!client_id, referrals: referralsMade, referral_updates: referralUpdates, answers: ans,
+  const groupClients = db.prepare('SELECT COUNT(*) n FROM encounter_clients WHERE encounter_id = ?').get(e.id).n;
+  res.json({ encounter: { ...pub, client_linked: !!client_id, group_clients: groupClients, referrals: referralsMade, referral_updates: referralUpdates, answers: ans,
     canEdit: allowsEncounter(req.user, 'editScope', e, req.projectIds), canDelete: allowsEncounter(req.user, 'deleteScope', e, req.projectIds) },
     questions: allQs });
 });
@@ -997,7 +1026,7 @@ app.post('/api/client-errors', clientErrorLimiter, (req, res) => {
   res.status(201).json({ codes });
 });
 app.get('/api/errors', requireAuth, requirePerm('manageUsers'), (req, res) => {
-  res.json({ rows: errorlog.list({ days: req.query.days, kind: req.query.kind || null }), build: BUILD_ID });
+  res.json({ rows: errorlog.list({ days: req.query.days, kind: req.query.kind || null }), build: BUILD_ID, node: process.version });
 });
 app.delete('/api/errors', requireAuth, requirePerm('manageUsers'), (req, res) => {
   const n = errorlog.clear();
@@ -1023,7 +1052,7 @@ function validateRole(b) {
 app.get('/api/roles', requireAuth, requirePerm('manageUsers'), (req, res) => {
   res.json({ roles: Object.values(perms.roles()).map(roleView), fields: perms.PERMISSION_FIELDS, recorderRoles: RECORDER_ROLES.slice(0, 2) });
 });
-app.post('/api/roles', requireAuth, requirePerm('manageUsers'), (req, res) => {
+app.post('/api/roles', requireAuth, requirePerm('manageUsers'), requireAdminRole, (req, res) => {
   const b = req.body; const err = validateRole(b); if (err) return bad(res, err);
   const label = String(b.label).trim();
   if (Object.values(perms.roles()).some(r => r.label.toLowerCase() === label.toLowerCase())) return bad(res, 'Samanniminen rooli on jo olemassa.');
@@ -1037,7 +1066,7 @@ app.post('/api/roles', requireAuth, requirePerm('manageUsers'), (req, res) => {
   audit(req.user.id, 'role_create', 'role', key, { label, permissions: p });
   res.status(201).json({ key });
 });
-app.put('/api/roles/:key', requireAuth, requirePerm('manageUsers'), (req, res) => {
+app.put('/api/roles/:key', requireAuth, requirePerm('manageUsers'), requireAdminRole, (req, res) => {
   const r = perms.role(req.params.key); if (!r) return bad(res, 'Roolia ei löydy.', 404);
   if (r.key === 'admin') return bad(res, 'Admin-roolin oikeuksia ei voi muuttaa.');
   const b = req.body; const err = validateRole(b); if (err) return bad(res, err);
@@ -1059,7 +1088,7 @@ app.put('/api/roles/:key', requireAuth, requirePerm('manageUsers'), (req, res) =
   audit(req.user.id, 'role_update', 'role', r.key, { label, permissions: p, active });
   res.json({ ok: true });
 });
-app.delete('/api/roles/:key', requireAuth, requirePerm('manageUsers'), (req, res) => {
+app.delete('/api/roles/:key', requireAuth, requirePerm('manageUsers'), requireAdminRole, (req, res) => {
   const r = perms.role(req.params.key); if (!r) return bad(res, 'Roolia ei löydy.', 404);
   if (r.builtin) return bad(res, 'Valmista roolia ei voi poistaa. Voit poistaa sen käytöstä.');
   if (db.prepare('SELECT COUNT(*) n FROM users WHERE role = ?').get(r.key).n) return bad(res, 'Roolilla on käyttäjiä (myös suljettuja). Poista rooli käytöstä tai vaihda käyttäjien rooli.');
@@ -1096,6 +1125,7 @@ function setUserProjects(userId, ids) {
 
 app.post('/api/users', requireAuth, requirePerm('manageUsers'), (req, res) => {
   const err = validateUserBody(req.body); if (err) return bad(res, err);
+  if (touchesAdmin(req)) return bad(res, 'Vain pääkäyttäjä voi antaa pääkäyttäjän roolin.', 403);
   if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(req.body.email)) return bad(res, 'Sähköpostiosoite on jo käytössä.');
   const method = req.body.auth_method || 'local';
   // Microsoft-tunnuksella ei ole salasanaa; kirjautuminen yhdistyy sähköpostiosoitteen perusteella
@@ -1115,6 +1145,7 @@ app.put('/api/users/:id', requireAuth, requirePerm('manageUsers'), (req, res) =>
   const u = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!u) return bad(res, 'Käyttäjää ei löydy.', 404);
   const err = validateUserBody(req.body, u.role); if (err) return bad(res, err);
+  if (touchesAdmin(req, u)) return bad(res, 'Vain pääkäyttäjä voi antaa pääkäyttäjän roolin tai muokata pääkäyttäjää.', 403);
   const other = db.prepare('SELECT id FROM users WHERE email = ? AND id <> ?').get(req.body.email, id);
   if (other) return bad(res, 'Sähköpostiosoite on jo käytössä.');
   const active = req.body.active === false ? 0 : 1;
@@ -1141,7 +1172,9 @@ app.put('/api/users/:id', requireAuth, requirePerm('manageUsers'), (req, res) =>
 // Kadonnut puhelin tai uusi todennussovellus: käyttäjä ottaa MFA:n uudelleen käyttöön seuraavalla kirjautumisella
 app.post('/api/users/:id/reset-mfa', requireAuth, requirePerm('manageUsers'), (req, res) => {
   const id = Number(req.params.id);
-  if (!db.prepare('SELECT 1 FROM users WHERE id = ?').get(id)) return bad(res, 'Käyttäjää ei löydy.', 404);
+  const target = db.prepare('SELECT role FROM users WHERE id = ?').get(id);
+  if (!target) return bad(res, 'Käyttäjää ei löydy.', 404);
+  if (touchesAdmin(req, target)) return bad(res, 'Vain pääkäyttäjä voi muokata pääkäyttäjää.', 403);
   db.prepare('UPDATE users SET mfa_secret = NULL, mfa_enabled = 0, mfa_last_step = NULL WHERE id = ?').run(id);
   db.prepare("DELETE FROM sessions WHERE json_extract(sess, '$.userId') = ?").run(id);
   audit(req.user.id, 'user_reset_mfa', 'user', id);
@@ -1150,8 +1183,9 @@ app.post('/api/users/:id/reset-mfa', requireAuth, requirePerm('manageUsers'), (r
 
 app.post('/api/users/:id/reset-password', requireAuth, requirePerm('manageUsers'), (req, res) => {
   const id = Number(req.params.id);
-  const target = db.prepare('SELECT auth_method FROM users WHERE id = ?').get(id);
+  const target = db.prepare('SELECT auth_method, role FROM users WHERE id = ?').get(id);
   if (!target) return bad(res, 'Käyttäjää ei löydy.', 404);
+  if (touchesAdmin(req, target)) return bad(res, 'Vain pääkäyttäjä voi muokata pääkäyttäjää.', 403);
   if (target.auth_method === 'entra') return bad(res, 'Microsoft-tunnuksen salasanaa hallitaan Microsoftin palveluissa.');
   const pw = tempPassword();
   db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?').run(bcrypt.hashSync(pw, 12), id);
@@ -1405,7 +1439,7 @@ app.use(express.static(PUBLIC_DIR, { index: false, setHeaders: (res, filePath) =
   // Versioidut tiedostot: selain tarkistaa muutokset aina (ETag), joten päivitys näkyy heti.
   res.setHeader('Cache-Control', 'no-cache');
 } }));
-app.get('/version', (req, res) => res.json({ build: BUILD_ID, node: process.version }));  // Node-versio tietoturvapäivitysten tarkistamiseen
+app.get('/version', (req, res) => res.json({ build: BUILD_ID }));  // Node-versio näkyy vain ylläpidolle (Virheloki)
 app.get(/^\/(?!api\/).*/, sendIndex);
 app.use('/api', (req, res) => bad(res, 'Ei löydy.', 404));
 app.use((err, req, res, next) => {
@@ -1422,7 +1456,11 @@ if (require.main === module) {
   if (created) {
     console.log('\n=== Ensimmäinen admin-käyttäjä luotu ===');
     console.log(`Sähköposti: ${created.email}`);
-    console.log(`Salasana:   ${created.password}   (vaihdettava ensimmäisellä kirjautumisella)\n`);
+    // Tuotannossa salasanaa ei kirjoiteta lokiin (lokit päätyvät Log Analyticsiin): käytä ADMIN_PASSWORD-asetusta
+    // tai salasanan palautusta. Kehityksessä satunnainen salasana näytetään, jotta pääsee kirjautumaan.
+    if (process.env.ADMIN_PASSWORD) console.log('Salasana:   ADMIN_PASSWORD-asetuksen mukainen (vaihdettava ensimmäisellä kirjautumisella)\n');
+    else if (IS_PROD) console.log('Salasana:   satunnainen, ei näytetä. Aseta salasana palautuslinkillä (Unohtuiko salasana?) tai ADMIN_PASSWORD-asetuksella.\n');
+    else console.log(`Salasana:   ${created.password}   (vaihdettava ensimmäisellä kirjautumisella)\n`);
   }
   if (!process.env.SESSION_SECRET) console.warn('VAROITUS: SESSION_SECRET puuttuu – istunnot katkeavat uudelleenkäynnistyksessä.');
   if (!clients.ENABLED) console.warn('VAROITUS: PSEUDONYM_KEY puuttuu (väh. 16 merkkiä) – asiakastunnisteet ja palveluohjausten seuranta eivät ole käytössä.');

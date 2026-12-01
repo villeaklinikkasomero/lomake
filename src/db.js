@@ -529,7 +529,15 @@ once('yhteiset_2027_nakyvyys', () => {
 
 const DIGITAL_LOCATION = 'Digialustalla';
 
+// Tietoturvatapahtumat kirjoitetaan myös konsoliin yhtenä JSON-rivinä, jotta Azure Monitor voi hälyttää
+// niistä (Log Analytics). Riville ei laiteta sähköpostia eikä muita yksityiskohtia, vain tunnisteet.
+const SECURITY_EVENTS = new Set(['login_failed', 'mfa_failed', 'user_create', 'user_update', 'user_reset_mfa', 'user_reset_password',
+  'role_create', 'role_update', 'role_delete', 'config_import', 'password_reset_done']);
 function audit(userId, action, entity, entityId, details) {
+  if (SECURITY_EVENTS.has(action) && process.env.NODE_ENV !== 'test') {
+    console.log(JSON.stringify({ security_event: action, user_id: userId ?? null, entity: entity ?? null, entity_id: entityId == null ? null : String(entityId),
+      role: details && details.role ? String(details.role) : undefined }));
+  }
   db.prepare('INSERT INTO audit_log (user_id, action, entity, entity_id, details) VALUES (?,?,?,?,?)')
     .run(userId ?? null, action, entity ?? null, entityId == null ? null : String(entityId), details ? JSON.stringify(details) : null);
 }

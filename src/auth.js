@@ -27,8 +27,10 @@ function encrypt(plain) {
 function decrypt(blob) {
   const [v, iv, tag, data] = String(blob).split('.');
   if (v !== 'v1') throw new Error('Tuntematon salausmuoto');
-  const d = crypto.createDecipheriv('aes-256-gcm', encKey(), Buffer.from(iv, 'base64url'));
-  d.setAuthTag(Buffer.from(tag, 'base64url'));
+  const authTag = Buffer.from(String(tag || ''), 'base64url');
+  if (authTag.length !== 16) throw new Error('Virheellinen salaustunniste');
+  const d = crypto.createDecipheriv('aes-256-gcm', encKey(), Buffer.from(iv, 'base64url'), { authTagLength: 16 });
+  d.setAuthTag(authTag);
   return Buffer.concat([d.update(Buffer.from(data, 'base64url')), d.final()]).toString('utf8');
 }
 

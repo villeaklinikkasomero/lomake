@@ -19,6 +19,9 @@ function h(tag, attrs, ...children) {
 }
 const $app = document.getElementById('app');
 const fmtDate = (s) => { if (!s) return ''; const [y, m, d] = s.slice(0, 10).split('-'); return `${+d}.${+m}.${y}`; };
+// CSV-vienti: kaavaksi tulkittavat alkumerkit (= + - @ tab CR) neutraloidaan heittomerkillä, jottei Excel suorita
+// lokiin kirjautumatta lähetettyä tekstiä kaavana (CSV injection, OWASP).
+const csvSafe = (v) => { const t = String(v ?? ''); return /^[=+\-@\t\r]/.test(t) ? "'" + t : t; };
 const fmtDateTime = (s) => { if (!s) return ''; const d = new Date(s.replace(' ', 'T') + 'Z');
   return d.toLocaleString('fi-FI', { day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }); };
 const fmtNum = (n) => Number(n || 0).toLocaleString('fi-FI');
@@ -637,6 +640,8 @@ function renderEncounterForm(opts) {
     performer: init.performer || (init.id ? (isExternalPerformer(init) ? init.performer_type : String(init.performed_by ?? init.created_by)) : String(me.user.id)),
     // Asiakastunniste ja ohjaukset (vain uusi yksilökirjaus)
     client: { mode: 'none', ref: '', generated: false, checkedRef: null, summary: null, available: null, updates: {} },
+    // Ryhmäkirjauksen osallistujien nimimerkit (vain uusi ryhmäkirjaus): [{ ref, status, n }]
+    groupRefs: [],
     referrals: new Set(),
   };
   const qs = opts.questions;
@@ -789,7 +794,9 @@ function renderEncounterForm(opts) {
           h('div', { class: 'field', id: 'fw-persons' }, h('label', { for: 'f-persons' }, 'Eri osallistujien määrä'),
             h('input', { type: 'number', id: 'f-persons', inputmode: 'numeric', enterkeyhint: 'next', min: '1', max: '9999', step: '1', value: s.person_count,
               'aria-describedby': 'h-persons', oninput: (e) => { s.person_count = e.target.value; } }),
-            h('p', { class: 'help help-below', id: 'h-persons' }, 'Jätä tyhjäksi, jos ei tiedossa. Älä laske työntekijöitä tai ohjaajia.')))));
+            h('p', { class: 'help help-below', id: 'h-persons' }, 'Jätä tyhjäksi, jos ei tiedossa. Älä laske työntekijöitä tai ohjaajia.'))),
+        opts.allowClient && opts.clientTracking ? renderGroupRefs(s) : null,
+        !opts.allowClient && init.group_clients ? h('div', { class: 'notice info small' }, 'Osallistujien nimimerkkejä ei muuteta korjauksessa.') : null));
     } else {
       // Yksilökohtaamisella ei ole omia täytettäviä kenttiä: määritelmä on tyyppivalinnan alla
       if (opts.allowClient) parts.push(renderClientSection(s, opts));
@@ -827,6 +834,7 @@ function renderEncounterForm(opts) {
     const payload = { project_id: s.project_id, encounter_date: s.encounter_date, encounter_type: s.encounter_type,
       encounter_count: kind() === 'yksilo' ? 1 : s.encounter_count, person_count: kind() === 'ryhma' ? s.person_count : null,
       answers, performer: s.performer, client_request_id: s.requestId };
+    if (opts.allowClient && kind() === 'ryhma' && s.groupRefs.length) payload.group_refs = s.groupRefs.map(g => g.ref);
     if (opts.allowClient && kind() === 'yksilo') {
       // Palaava asiakas: haetaan automaattisesti, jos hakua ei ole tehty
       if (s.client.mode === 'existing' && s.client.checkedRef !== s.client.ref) {
@@ -890,7 +898,55 @@ function renderEncounterForm(opts) {
 // ---------------------------------------------------------------------------
 const normalizeRef = (v) => String(v || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 // Tunniste on hankekohtainen: hankkeen vaihtuessa aiempi tarkistus ei enää päde
-function resetClientCheck(s) { Object.assign(s.client, { checkedRef: null, summary: null, available: null, updates: {} }); }
+function resetClientCheck(s) {
+  Object.assign(s.client, { checkedRef: null, summary: null, available: null, updates: {} });
+  for (const g of s.groupRefs || []) { g.status = 'recheck'; g.n = 0; }
+}
+
+// Ryhmäkirjauksen osallistujien nimimerkit: yksi kerrallaan tekstikentällä ja Lisää-napilla.
+// Jokainen nimimerkki tarkistetaan heti (palaava vai uusi); palvelin yhdistää tunnetut ja luo uudet tallennuksessa.
+function renderGroupRefs(s) {
+  const list = h('ul', { class: 'ref-chips', 'aria-live': 'polite' });
+  const msg = h('div');
+  const input = h('input', { type: 'text', id: 'f-group-ref', maxlength: '40', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+    enterkeyhint: 'done', class: 'client-input', placeholder: 'nimimerkki',
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }, oninput: () => msg.replaceChildren() });
+  const err = (t) => { msg.replaceChildren(h('p', { class: 'field-error' }, t)); };
+  async function check(g) {
+    g.status = 'checking'; draw();
+    try {
+      const r = await api('/clients/lookup', { method: 'POST', body: { ref: g.ref, project_id: s.project_id, mode: 'existing' } });
+      g.status = r.found ? 'existing' : 'new'; g.n = r.found ? r.summary.encounters : 0;
+    } catch (ex) { g.status = 'error'; g.error = ex.message; }
+    draw();
+  }
+  function add() {
+    const ref = input.value.trim(); msg.replaceChildren();
+    if (!ref) return;
+    if (!s.project_id) return err('Valitse ensin hanke. Nimimerkit ovat hankekohtaisia.');
+    if (normalizeRef(ref).length < 3) return err('Vähintään 3 kirjainta tai numeroa.');
+    if (sensitiveHit(ref)) return err('Älä käytä oikeaa nimeä, henkilötunnusta tai yhteystietoja.');
+    if (s.groupRefs.some(g => normalizeRef(g.ref) === normalizeRef(ref))) return err('Nimimerkki on jo listalla.');
+    if (s.groupRefs.length >= 50) return err('Enintään 50 nimimerkkiä.');
+    const g = { ref, status: 'checking', n: 0 }; s.groupRefs.push(g);
+    input.value = ''; input.focus(); check(g);
+  }
+  const meta = (g) => g.status === 'checking' ? 'tarkistetaan…' : g.status === 'existing' ? `palaava · ${fmtNum(g.n)} ${g.n === 1 ? 'aiempi kohtaaminen' : 'aiempaa'}`
+    : g.status === 'new' ? 'uusi' : g.status === 'error' ? g.error : '';
+  function draw() {
+    list.replaceChildren(...s.groupRefs.map((g, i) => h('li', { class: 'ref-chip ref-chip-' + g.status },
+      h('span', { class: 'ref-chip-name' }, g.ref), h('span', { class: 'ref-chip-meta' }, meta(g)),
+      h('button', { type: 'button', class: 'ref-chip-x', 'aria-label': `Poista ${g.ref}`, onclick: () => { s.groupRefs.splice(i, 1); draw(); } }, '×'))));
+  }
+  draw();
+  // Hankkeen vaihtuessa nimimerkit tarkistetaan uuden hankkeen asiakkaista
+  if (s.project_id) for (const g of s.groupRefs) if (g.status === 'recheck') check(g);
+  return h('div', { class: 'field', id: 'fw-group-refs' },
+    h('label', { for: 'f-group-ref' }, 'Osallistujien nimimerkit ', h('span', { class: 'muted' }, '(valinnainen)')),
+    h('p', { class: 'help' }, 'Lisää nimimerkit yksi kerrallaan. Tuttu nimimerkki yhdistyy osallistujan aiempiin kohtaamisiin, uusi tallentuu kirjauksen mukana. Kaikkia osallistujia ei tarvitse lisätä. Älä käytä oikeita nimiä.'),
+    h('div', { class: 'actions client-row' }, input, h('button', { type: 'button', class: 'btn btn-secondary', onclick: add }, 'Lisää')),
+    msg, list);
+}
 async function lookupClient(s) {
   const ref = s.client.ref;
   if (!s.project_id) throw new Error('Valitse ensin hanke. Asiakastunnisteet ovat hankekohtaisia.');
@@ -1276,6 +1332,7 @@ async function viewDetail(id) {
       h('dt', null, countLabel(recordType(e.encounter_type) || { kind: e.kind })), h('dd', null, fmtNum(e.encounter_count)),
       e.kind === 'ryhma' ? [h('dt', null, 'Eri osallistujien määrä'), h('dd', null, e.person_count == null ? 'Ei tiedossa' : fmtNum(e.person_count))] : null,
       e.kind === 'yksilo' ? [h('dt', null, 'Asiakkaan tunniste'), h('dd', null, e.client_linked ? 'Tunnistettu asiakas (tunniste suojattu)' : 'Ei tunnistetta')] : null,
+      e.kind === 'ryhma' && e.group_clients ? [h('dt', null, 'Osallistujien nimimerkit'), h('dd', null, `${fmtNum(e.group_clients)} tunnistettua osallistujaa (tunnisteet suojattu)`)] : null,
       e.referrals && e.referrals.length ? [h('dt', null, 'Ohjattu palveluun'), h('dd', null, e.referrals.map(r => h('div', null, r.service, ' ', referralBadge(r.status))))] : null,
       e.referral_updates && e.referral_updates.length ? [h('dt', null, 'Kuitatut ohjaukset'), h('dd', null, e.referral_updates.map(r => h('div', null, `${r.service} (ohjattu ${fmtDate(r.referred_on)}) `, referralBadge(r.status))))] : null,
       h('dt', null, 'Kohtaamisen toteutti'), h('dd', null, isExternalPerformer(e) ? performerLabel(e.performer_type) : (e.performed_by_name || '–')),
@@ -2035,7 +2092,7 @@ async function viewRecurring() {
   $app.replaceChildren(...[
     statsTabs('#/toistuvat'),
     h('div', { class: 'page-head' }, h('div', null, h('h1', null, 'Toistuvat asiakkuudet'),
-      h('p', { class: 'muted' }, 'Yksilöasiakkaat, joilla on vähintään kaksi kohtaamista valitulla aikavälillä samassa hankkeessa. Näkymä kertoo, kuinka paljon työtä asiakkaan tukeminen ja kiinnittyminen palveluihin vaatii. Kaikki luvut ovat koosteita.'))),
+      h('p', { class: 'muted' }, 'Asiakkaat (yksilökirjausten tunnisteet ja ryhmäkirjausten nimimerkit), joilla on vähintään kaksi kohtaamista valitulla aikavälillä samassa hankkeessa. Näkymä kertoo, kuinka paljon työtä asiakkaan tukeminen ja kiinnittyminen palveluihin vaatii. Kaikki luvut ovat koosteita.'))),
     staffFilterBar(load, recState), box].filter(Boolean));
   await load();
 }
@@ -2901,7 +2958,7 @@ async function viewErrors() {
         h('button', { class: 'btn btn-secondary', type: 'button', onclick: () => {
           const csv = '﻿' + ['Aika;Koodi;Tyyppi;Tila;Pyyntö;Näkymä;Käyttäjä;Rooli;Laite;Versio;Viesti;Lisätiedot'].concat(rows.map(r => [fmtDateTime(r.at), r.code, KIND[r.kind] || r.kind, r.status || '',
             r.method ? `${r.method} ${r.path || ''}` : (r.path || ''), r.view || '', r.user_name || '', state.me.roles[r.role] || r.role || '', r.device || '', r.build || '', r.message || '', r.detail || '']
-            .map(v => `"${String(v).replace(/"/g, '""')}"`).join(';'))).join('\r\n');
+            .map(v => `"${csvSafe(v).replace(/"/g, '""')}"`).join(';'))).join('\r\n');
           const a = h('a', { href: URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' })), download: `virheloki_${state.me.today}.csv` }); document.body.append(a); a.click(); a.remove();
         } }, 'Lataa CSV'),
         h('button', { class: 'btn btn-secondary', type: 'button', onclick: async (ev) => {

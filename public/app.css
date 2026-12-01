@@ -962,3 +962,17 @@ svg .series.cmp { stroke: var(--cmp, #8a8f96); stroke-width: 2; stroke-dasharray
 .nav-subgroup:first-child .nav-subheading { padding-top: .3rem; }
 .card > .checks + .notice, .card > .checks + .actions, .card > .checks ~ .actions { margin-top: 1rem; }
 .nav-cta + .nav-group { margin-top: 1rem; }
+
+/* Ryhmäkirjauksen nimimerkit: kevyet merkit kentän alla, rivittyvät eivätkä levitä asettelua */
+.ref-chips { list-style: none; margin: .25rem 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: .4rem; }
+.ref-chip { display: inline-flex; align-items: center; gap: .4rem; max-width: 100%; border: 1px solid var(--field-line, #c9cccf); background: var(--card);
+  border-radius: 999px; padding: .2rem .3rem .2rem .75rem; font-size: .875rem; }
+.ref-chip-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ref-chip-meta { color: var(--muted); font-size: .78rem; white-space: nowrap; }
+.ref-chip-existing { border-color: var(--ok); background: var(--ok-bg); }
+.ref-chip-existing .ref-chip-meta { color: var(--ok); }
+.ref-chip-error { border-color: var(--err); }
+.ref-chip-error .ref-chip-meta { color: var(--err); white-space: normal; }
+.ref-chip-x { border: 0; background: transparent; color: var(--muted); font-size: 1.15rem; line-height: 1; width: 28px; height: 28px; border-radius: 50%; cursor: pointer; }
+.ref-chip-x:hover { background: var(--field-line, #e3e5e8); color: var(--ink); }
+@media (max-width: 640px) { .ref-chip-x { width: 36px; height: 36px; } }
