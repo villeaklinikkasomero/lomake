@@ -958,3 +958,22 @@ test('ryhmäkirjaus: osallistujien nimimerkit yhdistyvät asiakkaisiin', async (
   assert.equal(r.status, 201);
   assert.equal((await look('ryhmä ilves')).found, false);
 });
+
+test('käyttäjien ja roolien Excel-vienti vain ylläpidolle', async () => {
+  const ExcelJS = require('exceljs');
+  const res = await users.admin('GET', '/users/export.xlsx', null, true);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /spreadsheetml/);
+  const wb = new ExcelJS.Workbook(); await wb.xlsx.load(Buffer.from(await res.arrayBuffer()));
+  const u = wb.getWorksheet('Käyttäjät'), r = wb.getWorksheet('Roolit');
+  assert.ok(u && r && wb.getWorksheet('Tietoa'));
+  assert.equal(u.getRow(1).getCell(2).value, 'Sähköposti');
+  const emails = []; u.eachRow((row, i) => { if (i > 1) emails.push(row.getCell(2).value); });
+  assert.ok(emails.includes('tv@t.fi'));
+  const keys = []; r.eachRow((row, i) => { if (i > 1) keys.push(row.getCell(2).value); });
+  assert.ok(keys.includes('admin') && keys.includes('tuntityontekija'));
+  // Ei salasanoja eikä MFA-salaisuuksia
+  const all = JSON.stringify(wb.worksheets.map(ws => ws.getSheetValues()));
+  assert.ok(!/\$2[aby]\$/.test(all) && !/mfa_secret|password_hash/.test(all));
+  assert.equal((await users.hanketyontekija('GET', '/users/export.xlsx', null, true)).status, 403);
+});

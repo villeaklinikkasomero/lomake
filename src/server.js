@@ -13,6 +13,7 @@ const perms = require('./permissions');
 const { can, scope, allowsEncounter } = perms;
 const recorderRoleOf = (role) => RECORDER_ROLES[perms.recorderIndex(role)] || RECORDER_ROLES[0];
 const { buildWorkbook } = require('./export');
+const { buildUsersWorkbook } = require('./userexport');
 const demo = require('./demo');
 const clients = require('./clients');
 const errorlog = require('./errorlog');
@@ -1098,6 +1099,19 @@ app.delete('/api/roles/:key', requireAuth, requirePerm('manageUsers'), requireAd
   res.json({ ok: true });
 });
 
+// Käyttäjien ja roolien Excel-vienti (vain ylläpito). Ei salasanoja eikä todennussovelluksia.
+app.get('/api/users/export.xlsx', requireAuth, requirePerm('manageUsers'), async (req, res) => {
+  const users = db.prepare('SELECT id, email, name, role, auth_method, active, mfa_enabled, last_login_at, created_at FROM users WHERE COALESCE(is_test, 0) = 0 ORDER BY name').all();
+  const links = db.prepare('SELECT up.user_id, p.name FROM user_projects up JOIN projects p ON p.id = up.project_id ORDER BY p.sort, p.name').all();
+  for (const u of users) u.project_names = links.filter(l => l.user_id === u.id).map(l => l.name);
+  const roles = Object.values(perms.roles()).map(roleView);
+  const wb = buildUsersWorkbook({ users, roles, fields: perms.PERMISSION_FIELDS, exportedAt: new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC' });
+  audit(req.user.id, 'users_export', 'user', null, { users: users.length });
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="kayttajat-ja-roolit_${today()}.xlsx"`);
+  await wb.xlsx.write(res);
+  res.end();
+});
 app.get('/api/users', requireAuth, requirePerm('manageUsers'), (req, res) => {
   const users = db.prepare('SELECT id, email, name, role, recorder_role, active, last_login_at, created_at, auth_method, mfa_enabled, entra_oid IS NOT NULL entra_linked FROM users ORDER BY name').all();
   const links = db.prepare('SELECT user_id, project_id FROM user_projects').all();

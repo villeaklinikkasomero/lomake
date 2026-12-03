@@ -2471,7 +2471,9 @@ async function viewUsers() {
   drawRows();
   $app.replaceChildren(adminTabs('#/hallinta/kayttajat'),
     h('div', { class: 'page-head' }, count,
-      h('button', { class: 'btn btn-primary', type: 'button', onclick: () => openEditor(null) }, '+ Uusi käyttäjä')),
+      h('div', { class: 'actions' },
+        h('a', { class: 'btn btn-secondary', href: '/api/users/export.xlsx', title: 'Käyttäjät ja roolit Exceliin (ei salasanoja). Tiedosto sisältää henkilötietoja.' }, icon('download'), ' Lataa Excel'),
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: () => openEditor(null) }, '+ Uusi käyttäjä'))),
     h('div', { class: 'card' }, h('div', { class: 'filters' },
       h('div', { class: 'field' }, h('label', { for: 'u-search' }, 'Hae'), search),
       h('div', { class: 'field' }, h('label', { for: 'u-role' + '-f' }, 'Rooli'), sel('role', 'u-role-f', 'Kaikki roolit', Object.entries(roles))),
